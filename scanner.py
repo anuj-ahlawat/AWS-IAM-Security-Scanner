@@ -2,20 +2,31 @@
 import boto3
 
 from slack_alert import send_slack_alert
-from checks import evaluate_users
+
+from checks import (
+    evaluate_users,
+    evaluate_root_mfa
+)
 
 
 def scan_iam():
 
     # Connect using the dedicated AWS CLI profile
-    session = boto3.Session(profile_name="iam-scanner")
+    session = boto3.Session(
+        profile_name="iam-scanner"
+    )
 
     iam = session.client("iam")
 
     users_data = []
 
-    # Get all IAM users using pagination
-    user_paginator = iam.get_paginator("list_users")
+    # -----------------------------------------
+    # 1. Get all IAM users
+    # -----------------------------------------
+
+    user_paginator = iam.get_paginator(
+        "list_users"
+    )
 
     for page in user_paginator.paginate():
 
@@ -24,7 +35,7 @@ def scan_iam():
             username = user["UserName"]
 
             # -----------------------------------------
-            # 1. Get MFA devices
+            # 2. Get MFA devices
             # -----------------------------------------
 
             mfa_devices = []
@@ -42,7 +53,7 @@ def scan_iam():
                 )
 
             # -----------------------------------------
-            # 2. Get access keys and last-used details
+            # 3. Get access keys and last-used details
             # -----------------------------------------
 
             access_keys = []
@@ -65,8 +76,10 @@ def scan_iam():
                         )
                     )
 
-                    last_used_info = last_used_response.get(
-                        "AccessKeyLastUsed", {}
+                    last_used_info = (
+                        last_used_response.get(
+                            "AccessKeyLastUsed", {}
+                        )
                     )
 
                     key["LastUsedDate"] = (
@@ -76,7 +89,7 @@ def scan_iam():
                     access_keys.append(key)
 
             # -----------------------------------------
-            # 3. Get attached managed policies
+            # 4. Get attached managed policies
             # -----------------------------------------
 
             policies = []
@@ -95,7 +108,6 @@ def scan_iam():
 
                     policy_arn = attached_policy["PolicyArn"]
 
-                    # Get managed policy details
                     policy_info = iam.get_policy(
                         PolicyArn=policy_arn
                     )
@@ -104,14 +116,17 @@ def scan_iam():
                         "DefaultVersionId"
                     ]
 
-                    # Get default policy version document
-                    version_response = iam.get_policy_version(
-                        PolicyArn=policy_arn,
-                        VersionId=version_id
+                    version_response = (
+                        iam.get_policy_version(
+                            PolicyArn=policy_arn,
+                            VersionId=version_id
+                        )
                     )
 
                     policies.append({
-                        "PolicyName": attached_policy["PolicyName"],
+                        "PolicyName": attached_policy[
+                            "PolicyName"
+                        ],
                         "PolicyArn": policy_arn,
                         "PolicyDocument": version_response[
                             "PolicyVersion"
@@ -119,7 +134,7 @@ def scan_iam():
                     })
 
             # -----------------------------------------
-            # 4. Get inline policies
+            # 5. Get inline policies
             # -----------------------------------------
 
             inline_paginator = iam.get_paginator(
@@ -146,7 +161,7 @@ def scan_iam():
                     })
 
             # -----------------------------------------
-            # 5. Store collected user information
+            # 6. Store collected user information
             # -----------------------------------------
 
             users_data.append({
@@ -157,16 +172,28 @@ def scan_iam():
             })
 
     # -----------------------------------------
-    # 6. Run IAM security checks
+    # 7. Run IAM-001 to IAM-005 checks
     # -----------------------------------------
 
     findings = evaluate_users(users_data)
+
+    # -----------------------------------------
+    # 8. IAM-006: Root account MFA check
+    # -----------------------------------------
+
+    account_summary = iam.get_account_summary()
+
+    root_findings = evaluate_root_mfa(
+        account_summary
+    )
+
+    findings.extend(root_findings)
 
     return users_data, findings
 
 
 # =============================================
-# Main execution
+# MAIN EXECUTION
 # =============================================
 
 if __name__ == "__main__":
@@ -190,10 +217,22 @@ if __name__ == "__main__":
                 f"{finding['finding_id']}"
             )
 
-            print(f"Service: {finding['service']}")
-            print(f"Resource: {finding['resource']}")
-            print(f"Title: {finding['title']}")
-            print(f"Message: {finding['message']}")
+            print(
+                f"Service: {finding['service']}"
+            )
+
+            print(
+                f"Resource: {finding['resource']}"
+            )
+
+            print(
+                f"Title: {finding['title']}"
+            )
+
+            print(
+                f"Message: {finding['message']}"
+            )
+
             print(
                 f"Recommendation: "
                 f"{finding['recommendation']}"
@@ -201,7 +240,15 @@ if __name__ == "__main__":
 
     else:
 
-        print("\nNo security misconfigurations found.")
+        print(
+            "\nNo security misconfigurations found."
+        )
 
-    # Send Slack notification
-    send_slack_alert(findings, len(users))
+    # -----------------------------------------
+    # 9. Send Slack notification
+    # -----------------------------------------
+
+    send_slack_alert(
+        findings,
+        len(users)
+    )

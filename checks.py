@@ -6,6 +6,10 @@ from urllib.parse import unquote
 from core.findings import create_finding
 
 
+# =============================================
+# IAM POLICY HELPER FUNCTIONS
+# =============================================
+
 def is_unrestricted_admin_policy(policy_document):
     """
     Detect Allow statements with Action:* and Resource:*,
@@ -56,8 +60,8 @@ def is_unrestricted_admin_policy(policy_document):
 
 def has_wildcard_service_permissions(policy_document):
     """
-    Detect policies granting all actions within a service,
-    such as s3:* or ec2:*, on all resources.
+    Detect service-level wildcard permissions such as
+    s3:* or ec2:* on all resources.
     """
 
     if isinstance(policy_document, str):
@@ -111,6 +115,10 @@ def has_wildcard_service_permissions(policy_document):
     return False
 
 
+# =============================================
+# IAM-001 TO IAM-005: USER SECURITY CHECKS
+# =============================================
+
 def evaluate_users(users, now=None, max_age_days=90):
 
     if now is None:
@@ -122,7 +130,10 @@ def evaluate_users(users, now=None, max_age_days=90):
 
         username = user["UserName"]
 
+        # -----------------------------------------
         # IAM-001: MFA configuration
+        # -----------------------------------------
+
         if not user["MFADevices"]:
 
             finding = create_finding(
@@ -131,19 +142,28 @@ def evaluate_users(users, now=None, max_age_days=90):
                 resource=username,
                 title="MFA Disabled",
                 severity="HIGH",
-                description=f"User {username} has no MFA enabled.",
-                recommendation="Enable MFA for this IAM user."
+                description=(
+                    f"User {username} has no MFA enabled."
+                ),
+                recommendation=(
+                    "Enable MFA for this IAM user."
+                )
             )
 
             finding.update({
                 "type": "MFA_MISSING",
                 "username": username,
-                "message": f"User {username} has no MFA enabled"
+                "message": (
+                    f"User {username} has no MFA enabled"
+                )
             })
 
             findings.append(finding)
 
+        # -----------------------------------------
         # IAM-002 and IAM-003: Access key security
+        # -----------------------------------------
+
         for key in user["AccessKeys"]:
 
             if key["Status"] != "Active":
@@ -152,7 +172,9 @@ def evaluate_users(users, now=None, max_age_days=90):
             created = key["CreateDate"]
 
             if created.tzinfo is None:
-                created = created.replace(tzinfo=timezone.utc)
+                created = created.replace(
+                    tzinfo=timezone.utc
+                )
 
             age_days = (now - created).days
 
@@ -228,17 +250,23 @@ def evaluate_users(users, now=None, max_age_days=90):
                         "username": username,
                         "unused_days": unused_days,
                         "message": (
-                            f"User {username} has an active access key "
-                            f"unused for {unused_days} days"
+                            f"User {username} has an active "
+                            f"access key unused for {unused_days} days"
                         )
                     })
 
                     findings.append(finding)
 
+        # -----------------------------------------
         # IAM-004 and IAM-005: Policy security
+        # -----------------------------------------
+
         for policy in user.get("Policies", []):
 
-            policy_name = policy.get("PolicyName", "Unknown")
+            policy_name = policy.get(
+                "PolicyName", "Unknown"
+            )
+
             policy_arn = policy.get("PolicyArn", "")
 
             policy_document = policy.get(
@@ -289,7 +317,6 @@ def evaluate_users(users, now=None, max_age_days=90):
 
                 findings.append(finding)
 
-                # Avoid duplicate IAM-005 for the same admin policy
                 continue
 
             # IAM-005: Wildcard service permissions
@@ -328,3 +355,58 @@ def evaluate_users(users, now=None, max_age_days=90):
                 findings.append(finding)
 
     return findings
+
+
+# =============================================
+# IAM-006: ROOT ACCOUNT MFA CHECK
+# =============================================
+
+def evaluate_root_mfa(account_summary):
+
+    """
+    Detect whether AWS root account MFA is enabled.
+
+    AWS Account Summary:
+    AccountMFAEnabled = 1 -> MFA enabled
+    AccountMFAEnabled = 0 -> MFA disabled
+    """
+
+    summary_map = account_summary.get(
+        "SummaryMap", {}
+    )
+
+    mfa_enabled = summary_map.get(
+        "AccountMFAEnabled"
+    )
+
+    # Do not create a finding if the information is missing.
+    if mfa_enabled not in (0, 1):
+        return []
+
+    if mfa_enabled == 0:
+
+        finding = create_finding(
+            finding_id="IAM-006",
+            service="IAM",
+            resource="AWS Root Account",
+            title="Root Account MFA Disabled",
+            severity="HIGH",
+            description=(
+                "AWS root account does not have MFA enabled."
+            ),
+            recommendation=(
+                "Enable MFA on the AWS root account immediately. "
+                "Prefer a phishing-resistant MFA method."
+            )
+        )
+
+        finding.update({
+            "type": "ROOT_MFA_DISABLED",
+            "message": (
+                "AWS root account does not have MFA enabled"
+            )
+        })
+
+        return [finding]
+
+    return []
