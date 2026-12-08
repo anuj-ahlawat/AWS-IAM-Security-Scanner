@@ -1,5 +1,114 @@
 
 from datetime import datetime, timezone
+import json
+from urllib.parse import unquote
+
+from core.findings import create_finding
+
+
+def is_unrestricted_admin_policy(policy_document):
+    """
+    Detect Allow statements with Action:* and Resource:*,
+    without a Condition.
+    """
+
+    if isinstance(policy_document, str):
+        try:
+            policy_document = json.loads(
+                unquote(policy_document)
+            )
+        except (json.JSONDecodeError, TypeError):
+            return False
+
+    if not isinstance(policy_document, dict):
+        return False
+
+    statements = policy_document.get("Statement", [])
+
+    if isinstance(statements, dict):
+        statements = [statements]
+
+    for statement in statements:
+
+        if not isinstance(statement, dict):
+            continue
+
+        if statement.get("Effect") != "Allow":
+            continue
+
+        if statement.get("Condition"):
+            continue
+
+        actions = statement.get("Action", [])
+        resources = statement.get("Resource", [])
+
+        if isinstance(actions, str):
+            actions = [actions]
+
+        if isinstance(resources, str):
+            resources = [resources]
+
+        if "*" in actions and "*" in resources:
+            return True
+
+    return False
+
+
+def has_wildcard_service_permissions(policy_document):
+    """
+    Detect policies granting all actions within a service,
+    such as s3:* or ec2:*, on all resources.
+    """
+
+    if isinstance(policy_document, str):
+        try:
+            policy_document = json.loads(
+                unquote(policy_document)
+            )
+        except (json.JSONDecodeError, TypeError):
+            return False
+
+    if not isinstance(policy_document, dict):
+        return False
+
+    statements = policy_document.get("Statement", [])
+
+    if isinstance(statements, dict):
+        statements = [statements]
+
+    for statement in statements:
+
+        if not isinstance(statement, dict):
+            continue
+
+        if statement.get("Effect") != "Allow":
+            continue
+
+        if statement.get("Condition"):
+            continue
+
+        actions = statement.get("Action", [])
+        resources = statement.get("Resource", [])
+
+        if isinstance(actions, str):
+            actions = [actions]
+
+        if isinstance(resources, str):
+            resources = [resources]
+
+        if "*" not in resources:
+            continue
+
+        for action in actions:
+
+            if (
+                isinstance(action, str)
+                and action.endswith(":*")
+                and action != "*"
+            ):
+                return True
+
+    return False
 
 
 def evaluate_users(users, now=None, max_age_days=90):
@@ -13,17 +122,28 @@ def evaluate_users(users, now=None, max_age_days=90):
 
         username = user["UserName"]
 
-        # Check 1: MFA configuration
+        # IAM-001: MFA configuration
         if not user["MFADevices"]:
 
-            findings.append({
-                "severity": "HIGH",
+            finding = create_finding(
+                finding_id="IAM-001",
+                service="IAM",
+                resource=username,
+                title="MFA Disabled",
+                severity="HIGH",
+                description=f"User {username} has no MFA enabled.",
+                recommendation="Enable MFA for this IAM user."
+            )
+
+            finding.update({
                 "type": "MFA_MISSING",
                 "username": username,
                 "message": f"User {username} has no MFA enabled"
             })
 
-        # Check 2: Access key age
+            findings.append(finding)
+
+        # IAM-002 and IAM-003: Access key security
         for key in user["AccessKeys"]:
 
             if key["Status"] != "Active":
@@ -31,24 +151,180 @@ def evaluate_users(users, now=None, max_age_days=90):
 
             created = key["CreateDate"]
 
-            # Handle timezone-naive test dates
             if created.tzinfo is None:
                 created = created.replace(tzinfo=timezone.utc)
 
             age_days = (now - created).days
 
+            # IAM-002: Old active access key
             if age_days > max_age_days:
 
-                findings.append({
-                    "severity": "MEDIUM",
+                finding = create_finding(
+                    finding_id="IAM-002",
+                    service="IAM",
+                    resource=username,
+                    title="Old Active Access Key",
+                    severity="MEDIUM",
+                    description=(
+                        f"Active access key for {username} "
+                        f"is {age_days} days old."
+                    ),
+                    recommendation=(
+                        "Rotate the access key and review "
+                        "whether it is still required."
+                    )
+                )
+
+                finding.update({
                     "type": "OLD_ACCESS_KEY",
                     "username": username,
                     "age_days": age_days,
                     "message": (
                         f"User {username} has an active "
-                        f"access key older than 90 days "
+                        f"access key older than {max_age_days} days "
                         f"({age_days} days)"
                     )
                 })
+
+                findings.append(finding)
+
+            # IAM-003: Unused active access key
+            if "LastUsedDate" in key:
+
+                last_used = key["LastUsedDate"]
+
+                if last_used is not None:
+
+                    if last_used.tzinfo is None:
+                        last_used = last_used.replace(
+                            tzinfo=timezone.utc
+                        )
+
+                    unused_days = (now - last_used).days
+
+                else:
+                    unused_days = age_days
+
+                if unused_days > max_age_days:
+
+                    finding = create_finding(
+                        finding_id="IAM-003",
+                        service="IAM",
+                        resource=username,
+                        title="Unused Active Access Key",
+                        severity="MEDIUM",
+                        description=(
+                            f"Active access key for {username} "
+                            f"has not been used for {unused_days} days."
+                        ),
+                        recommendation=(
+                            "Verify whether the key is required. "
+                            "Deactivate it if it is no longer needed."
+                        )
+                    )
+
+                    finding.update({
+                        "type": "UNUSED_ACCESS_KEY",
+                        "username": username,
+                        "unused_days": unused_days,
+                        "message": (
+                            f"User {username} has an active access key "
+                            f"unused for {unused_days} days"
+                        )
+                    })
+
+                    findings.append(finding)
+
+        # IAM-004 and IAM-005: Policy security
+        for policy in user.get("Policies", []):
+
+            policy_name = policy.get("PolicyName", "Unknown")
+            policy_arn = policy.get("PolicyArn", "")
+
+            policy_document = policy.get(
+                "PolicyDocument", {}
+            )
+
+            # IAM-004: Administrator-level permissions
+            is_admin_policy = (
+                policy_name == "AdministratorAccess"
+                and policy_arn.endswith(
+                    ":policy/AdministratorAccess"
+                )
+            )
+
+            if not is_admin_policy:
+                is_admin_policy = is_unrestricted_admin_policy(
+                    policy_document
+                )
+
+            if is_admin_policy:
+
+                finding = create_finding(
+                    finding_id="IAM-004",
+                    service="IAM",
+                    resource=username,
+                    title="Administrator-Level Permissions",
+                    severity="HIGH",
+                    description=(
+                        f"User {username} has unrestricted "
+                        f"administrator-level permissions through "
+                        f"policy {policy_name}."
+                    ),
+                    recommendation=(
+                        "Review whether administrator access is "
+                        "necessary. Apply least-privilege permissions."
+                    )
+                )
+
+                finding.update({
+                    "type": "ADMIN_ACCESS",
+                    "username": username,
+                    "policy_name": policy_name,
+                    "message": (
+                        f"User {username} has administrator-level "
+                        f"permissions through policy {policy_name}"
+                    )
+                })
+
+                findings.append(finding)
+
+                # Avoid duplicate IAM-005 for the same admin policy
+                continue
+
+            # IAM-005: Wildcard service permissions
+            if has_wildcard_service_permissions(
+                policy_document
+            ):
+
+                finding = create_finding(
+                    finding_id="IAM-005",
+                    service="IAM",
+                    resource=username,
+                    title="Wildcard Service Permissions",
+                    severity="HIGH",
+                    description=(
+                        f"User {username} has broad service-level "
+                        f"permissions through policy {policy_name}, "
+                        f"such as s3:* or ec2:*."
+                    ),
+                    recommendation=(
+                        "Replace wildcard service permissions "
+                        "with only the specific actions required. "
+                        "Apply least-privilege access."
+                    )
+                )
+
+                finding.update({
+                    "type": "WILDCARD_SERVICE_PERMISSIONS",
+                    "username": username,
+                    "policy_name": policy_name,
+                    "message": (
+                        f"User {username} has wildcard service "
+                        f"permissions through policy {policy_name}"
+                    )
+                })
+
+                findings.append(finding)
 
     return findings
